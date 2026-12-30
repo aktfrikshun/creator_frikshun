@@ -1,0 +1,62 @@
+name: FrikServer staging image
+on:
+  push:
+    branches: [frikserver-staging]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: frikserver-image-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-test-publish:
+    if: github.ref == 'refs/heads/frikserver-staging'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/aktfrikshun/creator_frikshun:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build immutable image
+        run: docker build --label "org.opencontainers.image.source=https://github.com/aktfrikshun/creator_frikshun" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Run offline synthetic tests
+        run: |
+          docker run --rm --network none -e DATABASE_URL=sqlite+pysqlite:///:memory: -e CREATOR_AUTH_REQUIRED=false "$IMAGE" python -m unittest discover -s tests
+      - name: Smoke actual HTTP endpoint with isolated PostgreSQL
+        run: |
+          set -euo pipefail
+          docker network create --internal creator-ci
+          trap 'docker rm -f creator-ci-app creator-ci-db >/dev/null 2>&1 || true; docker network rm creator-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name creator-ci-db --network creator-ci -e POSTGRES_USER=ci -e POSTGRES_PASSWORD=ci-only -e POSTGRES_DB=creator_ci postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+          for i in {1..30}; do docker exec creator-ci-db pg_isready -U ci -d creator_ci && break; sleep 2; done
+          docker exec creator-ci-db pg_isready -U ci -d creator_ci
+          docker run -d --name creator-ci-app --network creator-ci -e DATABASE_URL=postgresql+psycopg://ci:ci-only@creator-ci-db:5432/creator_ci "$IMAGE"
+          for i in {1..30}; do
+            if docker exec creator-ci-app python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:5050/terms', timeout=3).status == 200"; then exit 0; fi
+            sleep 2
+          done
+          docker logs creator-ci-app
+          exit 1
+      - name: Publish only after tests and smoke pass
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE" | tee "$RUNNER_TEMP/push.txt"
+          digest=$(awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/push.txt" | tail -1)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          actual=$(docker buildx imagetools inspect "$IMAGE" | awk '/^Digest:/ {print $2; exit}')
+          [[ "$actual" == "$digest" ]]
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" --arg image "${IMAGE%:*}" --arg digest "$digest" '{repository:$repository,branch:$branch,commit:$commit,image:$image,digest:$digest}' > deployment.json
+      - name: Upload verified deployment candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frikserver-deploy-${{ github.sha }}
+          path: deployment.json
+          retention-days: 7
+          if-no-files-found: error

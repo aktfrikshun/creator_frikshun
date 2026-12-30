@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+.venv
+instance
+artifacts
+output
+__pycache__
+**/__pycache__
+*.pyc
+docs
+.agents
+.github
+ops
