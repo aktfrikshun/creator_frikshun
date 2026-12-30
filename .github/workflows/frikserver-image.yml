@@ -30,10 +30,13 @@ jobs:
           set -euo pipefail
           docker network create --internal creator-ci
           trap 'docker rm -f creator-ci-app creator-ci-db >/dev/null 2>&1 || true; docker network rm creator-ci >/dev/null 2>&1 || true' EXIT
-          docker run -d --name creator-ci-db --network creator-ci -e POSTGRES_USER=ci -e POSTGRES_PASSWORD=ci-only -e POSTGRES_DB=creator_ci postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          printf '::add-mask::%s\n' "$POSTGRES_PASSWORD"
+          export DATABASE_URL="postgresql+psycopg://ci:${POSTGRES_PASSWORD}@creator-ci-db:5432/creator_ci"
+          docker run -d --name creator-ci-db --network creator-ci -e POSTGRES_USER=ci -e POSTGRES_PASSWORD -e POSTGRES_DB=creator_ci postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
           for i in {1..30}; do docker exec creator-ci-db pg_isready -U ci -d creator_ci && break; sleep 2; done
           docker exec creator-ci-db pg_isready -U ci -d creator_ci
-          docker run -d --name creator-ci-app --network creator-ci -e DATABASE_URL=postgresql+psycopg://ci:ci-only@creator-ci-db:5432/creator_ci "$IMAGE"
+          docker run -d --name creator-ci-app --network creator-ci -e DATABASE_URL "$IMAGE"
           for i in {1..30}; do
             if docker exec creator-ci-app python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:5050/terms', timeout=3).status == 200"; then exit 0; fi
             sleep 2
