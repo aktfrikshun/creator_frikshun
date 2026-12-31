@@ -1,0 +1,7 @@
+{
+  "repository": "aktfrikshun/creator_frikshun",
+  "staging_commit": "dae68e48a261045e0baab69be5adf919e6785357",
+  "staging_run_id": 52998696204,
+  "image": "ghcr.io/aktfrikshun/creator_frikshun",
+  "digest": "sha256:9f6779d890e62f148dbb5b36b0fcbb7f3d9df273b6b29cb3387f5c34296e0c2b"
+}
