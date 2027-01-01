@@ -1,0 +1,129 @@
+name: FrikServer Creator read-only candidate images
+on:
+  push:
+    branches: [frikserver-creator-readonly-web-candidate]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: creator-readonly-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-test-publish:
+    if: github.ref == 'refs/heads/frikserver-creator-readonly-web-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WEB_IMAGE: ghcr.io/aktfrikshun/creator_frikshun:readonly-web-${{ github.sha }}
+      LIBRARY_IMAGE: ghcr.io/aktfrikshun/creator_frikshun:readonly-library-${{ github.sha }}
+      FIXTURE_HOST: creator-private-rehearsal-0123456789ab
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build separate immutable candidates
+        run: |
+          set -euo pipefail
+          for variant in web library; do
+            file=Dockerfile.readonly
+            image="$WEB_IMAGE"
+            if [[ "$variant" == library ]]; then file=Dockerfile.readonly-library; image="$LIBRARY_IMAGE"; fi
+            docker build --platform linux/amd64 -f "$file" --label "org.opencontainers.image.source=https://github.com/aktfrikshun/creator_frikshun" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
+          done
+      - name: Offline unit tests
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --mount "type=bind,src=$GITHUB_WORKSPACE/tests,dst=/app/tests,readonly" "$LIBRARY_IMAGE" python -m unittest discover -s tests -p test_private_readonly_web.py -v
+          docker run --rm --network none --mount "type=bind,src=$GITHUB_WORKSPACE/tests,dst=/app/tests,readonly" "$LIBRARY_IMAGE" python -m unittest discover -s tests -p test_private_library_web.py -v
+      - name: Test PostgreSQL 16 and both actual HTTP candidates
+        run: |
+          set -euo pipefail
+          docker network create --internal creator-ro-ci
+          docker volume create creator-ro-ci-secrets
+          trap 'docker rm -f creator-ro-ci-web creator-ro-ci-library "$FIXTURE_HOST" >/dev/null 2>&1 || true; docker network rm creator-ro-ci >/dev/null 2>&1 || true; docker volume rm creator-ro-ci-secrets >/dev/null 2>&1 || true' EXIT
+          export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          export CREATOR_SYNTHETIC_ADMIN_PASSWORD="$POSTGRES_PASSWORD"
+          export CREATOR_SYNTHETIC_READER_PASSWORD="$(openssl rand -hex 32)"
+          export CREATOR_SYNTHETIC_ACCESS_TOKEN="$(openssl rand -hex 32)"
+          for secret in "$POSTGRES_PASSWORD" "$CREATOR_SYNTHETIC_READER_PASSWORD" "$CREATOR_SYNTHETIC_ACCESS_TOKEN"; do printf '::add-mask::%s\n' "$secret"; done
+          docker run -d --name "$FIXTURE_HOST" --network creator-ro-ci -e POSTGRES_USER=ci_fixture_admin -e POSTGRES_PASSWORD postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+          for i in {1..30}; do docker exec "$FIXTURE_HOST" pg_isready -h 127.0.0.1 -U ci_fixture_admin -d postgres && break; sleep 2; done
+          docker exec "$FIXTURE_HOST" pg_isready -h 127.0.0.1 -U ci_fixture_admin -d postgres
+          docker run --rm --network creator-ro-ci --mount "type=bind,src=$GITHUB_WORKSPACE/tests,dst=/app/tests,readonly" -e CREATOR_SYNTHETIC_TEST_ONLY=1 -e CREATOR_SYNTHETIC_TEST_HOST="$FIXTURE_HOST" -e CREATOR_SYNTHETIC_ADMIN_PASSWORD -e CREATOR_SYNTHETIC_READER_PASSWORD "$LIBRARY_IMAGE" python -m unittest discover -s tests -p test_private_readonly_postgres.py -v
+          docker run --rm -i --network none --user 0:0 --cap-drop ALL --cap-add CHOWN --mount type=volume,src=creator-ro-ci-secrets,dst=/run/secrets -e CREATOR_SYNTHETIC_READER_PASSWORD -e CREATOR_SYNTHETIC_ACCESS_TOKEN "$LIBRARY_IMAGE" python - <<'PY'
+          import os
+          from pathlib import Path
+          for name,key in [('readonly-db-password','CREATOR_SYNTHETIC_READER_PASSWORD'),('readonly-access-token','CREATOR_SYNTHETIC_ACCESS_TOKEN')]:
+              path=Path('/run/secrets')/name
+              path.write_text(os.environ[key]);path.chmod(0o400);os.chown(path,1000,1000)
+          PY
+          for variant in web library; do
+            image="$WEB_IMAGE"; [[ "$variant" != library ]] || image="$LIBRARY_IMAGE"
+            docker run -d --name "creator-ro-ci-$variant" --network creator-ro-ci --cap-drop ALL --security-opt no-new-privileges:true --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777 --mount type=volume,src=creator-ro-ci-secrets,dst=/run/secrets,readonly -e CREATOR_READONLY_DB_HOST="$FIXTURE_HOST" "$image"
+            for i in {1..30}; do docker exec "creator-ro-ci-$variant" python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:5050/health',timeout=3).status==200" && break; sleep 2; done
+            docker exec -i "creator-ro-ci-$variant" python - "$variant" <<'PY'
+          import base64,http.client,sys
+          from pathlib import Path
+          variant=sys.argv[1]
+          token=Path('/run/secrets/readonly-access-token').read_text()
+          endpoint='/private/status' if variant=='web' else '/library'
+          def req(path,method='GET',auth=None):
+              headers={} if auth is None else {'Authorization':auth}
+              c=http.client.HTTPConnection('127.0.0.1',5050,timeout=5)
+              c.request(method,path,headers=headers);r=c.getresponse();out=(r.status,r.read());c.close();return out
+          assert req('/health')[0]==200
+          assert req(endpoint)[0]==401
+          assert req(endpoint,auth='Bearer '+'0'*64)[0]==401
+          auth='Bearer '+token
+          status,body=req(endpoint,auth=auth);assert status==200
+          if variant=='web': assert b'"reader_verified":true' in body and b'Synthetic private artifact' not in body
+          else:
+              assert b'Synthetic private artifact' in body and b'2 drafts' in body
+              basic='Basic '+base64.b64encode(('rehearsal-review:'+token).encode()).decode()
+              assert req('/library?q=PRIVATE',auth=basic)[0]==200
+              assert b'No matching artifacts' in req('/library?q=absent',auth=basic)[1]
+          for path in ('/','/oauth/threads/callback','/auth/google/login','/model-photo-upload','/metrics','/publish','/custom-posts/1/media'):
+              assert req(path,auth=auth)[0]==404
+          for method in ('POST','PUT','PATCH','DELETE','OPTIONS','HEAD'):
+              assert req(endpoint,method,auth)[0]==405
+          assert req(endpoint+'?unexpected=1',auth=auth)[0] in (400,404)
+          PY
+            if docker run --rm --network none -e OPENAI_API_KEY=synthetic-forbidden "$image" >/dev/null 2>&1; then echo 'Forbidden provider configuration accepted'; exit 1; fi
+            bindings=$(docker inspect --format '{{json .HostConfig.PortBindings}}' "creator-ro-ci-$variant")
+            [[ "$bindings" == '{}' || "$bindings" == 'null' ]]
+          done
+          [[ $(docker network inspect --format '{{.Internal}} {{.EnableIPv6}}' creator-ro-ci) == 'true false' ]]
+          [[ $(docker exec "$FIXTURE_HOST" psql -X -qAt -U ci_fixture_admin -d creator_private_rehearsal -c 'SELECT count(*) FROM creator_artifacts') == 1 ]]
+          [[ $(docker exec "$FIXTURE_HOST" psql -X -qAt -U ci_fixture_admin -d creator_private_rehearsal -c 'SELECT count(*) FROM creator_post_drafts') == 3 ]]
+      - name: Publish immutable candidates only after all gates
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for variant in web library; do
+            image="$WEB_IMAGE"; [[ "$variant" != library ]] || image="$LIBRARY_IMAGE"
+            if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then echo 'Refusing to overwrite immutable commit tag'; exit 1; fi
+            docker push "$image" | tee "$RUNNER_TEMP/push-$variant.txt"
+            digest=$(awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/push-$variant.txt" | tail -1)
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            actual=$(docker buildx imagetools inspect "$image" | awk '/^Digest:/&&!seen++ {print $2}')
+            [[ "$actual" == "$digest" ]]
+            jq -n --arg repository "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" --arg image "${image%:*}" --arg digest "$digest" --arg purpose "private-readonly-$variant-candidate" --arg tag "${image##*:}" '{repository:$repository,branch:$branch,commit:$commit,image:$image,digest:$digest,purpose:$purpose,tag:$tag}' > "readonly-$variant-candidate.json"
+          done
+      - name: Upload verified diagnostic candidate receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frikserver-readonly-web-${{ github.sha }}
+          path: readonly-web-candidate.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload verified library candidate receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frikserver-readonly-library-${{ github.sha }}
+          path: readonly-library-candidate.json
+          retention-days: 7
+          if-no-files-found: error
