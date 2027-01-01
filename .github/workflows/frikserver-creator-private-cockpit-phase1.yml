@@ -1,0 +1,128 @@
+name: FrikServer Creator private cockpit phase 1
+on:
+  push:
+    branches: [frikserver-creator-private-cockpit-phase1]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: creator-private-cockpit-phase1-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-test-publish:
+    if: github.ref == 'refs/heads/frikserver-creator-private-cockpit-phase1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/aktfrikshun/creator_frikshun:private-cockpit-phase1-${{ github.sha }}
+      FIXTURE_HOST: creator-private-rehearsal-0123456789ab
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build immutable minimal owner-private image
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -f Dockerfile.private-cockpit-phase1 --label "org.opencontainers.image.source=https://github.com/aktfrikshun/creator_frikshun" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Offline synthetic Flask tests
+        run: |
+          set -euo pipefail
+          for module in test_private_readonly_web.py test_private_library_web.py test_private_cockpit_phase1.py; do
+            docker run --rm --network none --mount "type=bind,src=$GITHUB_WORKSPACE/tests,dst=/app/tests,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/private_library_web.py,dst=/app/private_library_web.py,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/templates/private_library.html,dst=/app/templates/private_library.html,readonly" "$IMAGE" python -m unittest discover -s tests -p "$module" -v
+          done
+      - name: Synthetic PostgreSQL 16 and actual owner-private HTTP proof
+        run: |
+          set -euo pipefail
+          docker network create --internal creator-cockpit-phase1-ci
+          docker volume create creator-cockpit-phase1-ci-secrets
+          trap 'docker rm -f creator-cockpit-phase1-ci-app "$FIXTURE_HOST" >/dev/null 2>&1 || true; docker network rm creator-cockpit-phase1-ci >/dev/null 2>&1 || true; docker volume rm creator-cockpit-phase1-ci-secrets >/dev/null 2>&1 || true' EXIT
+          export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          export CREATOR_SYNTHETIC_ADMIN_PASSWORD="$POSTGRES_PASSWORD"
+          export CREATOR_SYNTHETIC_READER_PASSWORD="$(openssl rand -hex 32)"
+          export CREATOR_SYNTHETIC_COCKPIT_PASSWORD="$(openssl rand -hex 32)"
+          export CREATOR_SYNTHETIC_ACCESS_TOKEN="$(openssl rand -hex 32)"
+          for secret in "$POSTGRES_PASSWORD" "$CREATOR_SYNTHETIC_READER_PASSWORD" "$CREATOR_SYNTHETIC_COCKPIT_PASSWORD" "$CREATOR_SYNTHETIC_ACCESS_TOKEN"; do printf '::add-mask::%s\n' "$secret"; done
+          docker run -d --name "$FIXTURE_HOST" --network creator-cockpit-phase1-ci -e POSTGRES_USER=ci_fixture_admin -e POSTGRES_PASSWORD postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+          for i in {1..30}; do docker exec "$FIXTURE_HOST" pg_isready -h 127.0.0.1 -U ci_fixture_admin -d postgres && break; sleep 2; done
+          docker exec "$FIXTURE_HOST" pg_isready -h 127.0.0.1 -U ci_fixture_admin -d postgres
+          docker run --rm --network creator-cockpit-phase1-ci --mount "type=bind,src=$GITHUB_WORKSPACE/tests,dst=/app/tests,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/private_library_web.py,dst=/app/private_library_web.py,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/templates/private_library.html,dst=/app/templates/private_library.html,readonly" -e CREATOR_SYNTHETIC_TEST_ONLY=1 -e CREATOR_SYNTHETIC_TEST_HOST="$FIXTURE_HOST" -e CREATOR_SYNTHETIC_ADMIN_PASSWORD -e CREATOR_SYNTHETIC_READER_PASSWORD -e CREATOR_SYNTHETIC_COCKPIT_PASSWORD "$IMAGE" python -m unittest discover -s tests -p test_private_readonly_postgres.py -v 2>&1 | tee "$RUNNER_TEMP/creator-cockpit-pg-tests.txt"
+          grep -F 'Ran 4 tests' "$RUNNER_TEMP/creator-cockpit-pg-tests.txt" >/dev/null
+          ! grep -E '^OK \(skipped=' "$RUNNER_TEMP/creator-cockpit-pg-tests.txt"
+          before=$(docker exec "$FIXTURE_HOST" psql -X -qAt -U ci_fixture_admin -d creator_private_rehearsal -c "SELECT md5((SELECT json_agg(a ORDER BY id)::text FROM creator_artifacts a)||(SELECT json_agg(d ORDER BY id)::text FROM creator_post_drafts d));")
+          [[ "$before" =~ ^[a-f0-9]{32}$ ]]
+          docker run --rm -i --network none --user 0:0 --cap-drop ALL --cap-add CHOWN --mount type=volume,src=creator-cockpit-phase1-ci-secrets,dst=/run/secrets -e CREATOR_SYNTHETIC_COCKPIT_PASSWORD -e CREATOR_SYNTHETIC_ACCESS_TOKEN "$IMAGE" python - <<'PY'
+          import os
+          from pathlib import Path
+          for name,key in [('creator-cockpit-db-password','CREATOR_SYNTHETIC_COCKPIT_PASSWORD'),('creator-cockpit-access-token','CREATOR_SYNTHETIC_ACCESS_TOKEN')]:
+              path=Path('/run/secrets')/name
+              path.write_text(os.environ[key]);path.chmod(0o400);os.chown(path,1000,1000)
+          PY
+          docker run -d --name creator-cockpit-phase1-ci-app --network creator-cockpit-phase1-ci --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777 --mount type=volume,src=creator-cockpit-phase1-ci-secrets,dst=/run/secrets,readonly -e CREATOR_COCKPIT_SCOPE=owner-private-readonly-v1 -e CREATOR_READONLY_DB_HOST="$FIXTURE_HOST" "$IMAGE"
+          for i in {1..30}; do docker exec creator-cockpit-phase1-ci-app python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:5050/health',timeout=3).status==200" && break; sleep 2; done
+          docker exec -i creator-cockpit-phase1-ci-app python - <<'PY'
+          import base64,http.client
+          from pathlib import Path
+          token=Path('/run/secrets/creator-cockpit-access-token').read_text().strip()
+          def req(path,method='GET',auth=None,extra=None):
+              headers={} if auth is None else {'Authorization':auth}
+              headers.update(extra or {})
+              c=http.client.HTTPConnection('127.0.0.1',5050,timeout=5);c.request(method,path,headers=headers);r=c.getresponse();out=(r.status,r.read(),dict(r.headers));c.close();return out
+          assert req('/health')[0]==200
+          assert req('/library')[0]==401 and req('/library/1')[0]==401
+          assert req('/library',auth='Bearer '+'0'*64)[0]==401
+          auth='Bearer '+token
+          basic='Basic '+base64.b64encode(('creator-owner-review:'+token).encode()).decode()
+          old='Basic '+base64.b64encode(('rehearsal-review:'+token).encode()).decode()
+          assert req('/library/1',auth=old)[0]==401
+          status,body,headers=req('/library?q=PRIVATE',auth=basic)
+          assert status==200 and b'Synthetic private artifact' in body and b'/library/1' in body and b'2 drafts' in body
+          assert headers.get('Cache-Control')=='no-store' and 'Set-Cookie' not in headers
+          status,body,headers=req('/library/1',auth=auth)
+          assert status==200 and b'Synthetic summary' in body and b'Synthetic draft' in body and b'Synthetic second' in body and b'Archived' not in body
+          assert headers.get('Content-Security-Policy','').startswith("default-src 'none'")
+          assert req('/library/2',auth=auth)[0]==404 and req('/library?q=absent',auth=auth)[0]==200
+          for path in ('/','/oauth/threads/callback','/auth/google/login','/model-photo-upload','/model-photo-inbox','/api/v1/intake/fan-fragments','/metrics','/engagement','/publish','/worker','/custom-posts/1/media','/library/1/media','/library/%2e%2e%2fetc%2fpasswd','/library/1?path=/etc/passwd'):
+              assert req(path,auth=auth)[0]==404
+          for method in ('POST','PUT','PATCH','DELETE','OPTIONS','HEAD'):
+              assert req('/library/1',method,auth)[0]==405
+          assert req('/library?q=a&q=b',auth=auth)[0]==400
+          assert req('/library',auth=auth,extra={'Host':'public.example.test'})[0]==400
+          assert req('/library',auth=auth,extra={'X-Forwarded-Host':'public.example.test'})[0]==400
+          PY
+          # App internal network only, not a public or host port.
+          bindings=$(docker inspect --format '{{json .HostConfig.PortBindings}}' creator-cockpit-phase1-ci-app)
+          [[ "$bindings" == '{}' || "$bindings" == 'null' ]]
+          [[ $(docker network inspect --format '{{.Internal}} {{.EnableIPv6}}' creator-cockpit-phase1-ci) == 'true false' ]]
+          [[ $(docker inspect --format '{{json .NetworkSettings.Networks}}' creator-cockpit-phase1-ci-app | jq -r 'keys|join(",")') == 'creator-cockpit-phase1-ci' ]]
+          [[ $(docker inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}} {{.Config.User}}' creator-cockpit-phase1-ci-app) == 'true false 1000:1000' ]]
+          docker exec creator-cockpit-phase1-ci-app python -c "from pathlib import Path; assert all(line.split()[1] != '00000000' for line in Path('/proc/net/route').read_text().splitlines()[1:] if line.split())" # no IPv4 default egress route; network IPv6 disabled
+          after=$(docker exec "$FIXTURE_HOST" psql -X -qAt -U ci_fixture_admin -d creator_private_rehearsal -c "SELECT md5((SELECT json_agg(a ORDER BY id)::text FROM creator_artifacts a)||(SELECT json_agg(d ORDER BY id)::text FROM creator_post_drafts d));")
+          [[ "$before" == "$after" ]]
+          # Exact entrypoint must refuse missing scope, credentials, and injected provider config.
+          for denied in missing-scope missing-secret provider; do
+            args=(); [[ "$denied" == missing-scope ]] || args+=(-e CREATOR_COCKPIT_SCOPE=owner-private-readonly-v1 -e CREATOR_READONLY_DB_HOST="$FIXTURE_HOST")
+            if [[ "$denied" == provider ]]; then args+=(-e OPENAI_API_KEY=synthetic-forbidden --mount type=volume,src=creator-cockpit-phase1-ci-secrets,dst=/run/secrets,readonly); fi
+            if timeout 20s docker run --rm --network none "${args[@]}" "$IMAGE" >/dev/null 2>&1; then echo 'Forbidden candidate startup accepted'; exit 1; else code=$?; [[ "$code" != 124 ]]; fi
+          done
+      - name: Publish immutable candidate only after all gates
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then echo 'Refusing to overwrite immutable commit tag'; exit 1; fi
+          docker push "$IMAGE" | tee "$RUNNER_TEMP/push-private-cockpit-phase1.txt"
+          digest=$(awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/push-private-cockpit-phase1.txt" | tail -1)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          actual=$(docker buildx imagetools inspect "$IMAGE" | awk '/^Digest:/&&!seen++ {print $2}')
+          [[ "$actual" == "$digest" ]]
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" --arg image "${IMAGE%:*}" --arg digest "$digest" --arg purpose private-cockpit-phase1-candidate --arg tag "${IMAGE##*:}" '{repository:$repository,branch:$branch,commit:$commit,image:$image,digest:$digest,purpose:$purpose,tag:$tag}' > private-cockpit-phase1-candidate.json
+      - name: Upload verified private cockpit candidate receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frikserver-private-cockpit-phase1-${{ github.sha }}
+          path: private-cockpit-phase1-candidate.json
+          retention-days: 7
+          if-no-files-found: error

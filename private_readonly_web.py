@@ -39,12 +39,12 @@ def validate_env(env):
     return host
 
 
-def metadata_probe(connect):
+def metadata_probe(connect, *, expected_role=ROLE, readable_columns=READABLE_COLUMNS):
     """Metadata-only fixed queries, fail closed on schema or privilege drift."""
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT current_database(), current_user, current_setting('transaction_read_only'), has_database_privilege(current_user,current_database(),'CREATE,TEMP'), has_schema_privilege(current_user,'public','CREATE')")
-            if cur.fetchone() != (DB, ROLE, "on", False, False):
+            if cur.fetchone() != (DB, expected_role, "on", False, False):
                 raise ValueError("Database identity or read-only guards failed")
             cur.execute("SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls, EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid) FROM pg_roles WHERE rolname=current_user")
             if cur.fetchone() != (False, False):
@@ -55,7 +55,7 @@ def metadata_probe(connect):
                 raise ValueError("Unexpected table inventory or broad privilege")
             cur.execute("SELECT c.relname,a.attname,has_column_privilege(current_user,c.oid,a.attnum,'SELECT'),has_column_privilege(current_user,c.oid,a.attnum,'INSERT,UPDATE,REFERENCES') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f') AND a.attnum>0 AND NOT a.attisdropped")
             columns = cur.fetchall()
-            expected={(table,column) for table,names in READABLE_COLUMNS.items() for column in names}
+            expected={(table,column) for table,names in readable_columns.items() for column in names}
             if {(table,column) for table,column,readable,_ in columns if readable} != expected or any(write for _,_,_,write in columns):
                 raise ValueError("Unexpected column privilege")
     return {"status": "ok", "schema_verified": True, "reader_verified": True}

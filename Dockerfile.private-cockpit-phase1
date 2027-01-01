@@ -1,0 +1,12 @@
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN groupadd --system --gid 1000 reader && useradd --uid 1000 --gid 1000 --system reader \
+ && pip install --no-cache-dir 'Flask==3.1.3' 'psycopg[binary]==3.3.11' 'gunicorn==27.0.1'
+COPY --chown=reader:reader private_readonly_web.py private_cockpit_phase1.py ./
+COPY --chown=reader:reader templates/private_cockpit_library.html templates/private_cockpit_library.html
+COPY --chown=reader:reader templates/private_cockpit_detail.html templates/private_cockpit_detail.html
+USER 1000:1000
+EXPOSE 5050
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["python", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:5050/health', timeout=3).status==200"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5050", "--workers", "1", "--threads", "2", "--timeout", "15", "--access-logfile", "/dev/null", "private_cockpit_phase1:create_app()"]
