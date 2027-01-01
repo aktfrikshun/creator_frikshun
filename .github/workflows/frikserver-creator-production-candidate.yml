@@ -1,0 +1,86 @@
+name: FrikServer Creator private production candidate
+on:
+  push:
+    branches: [frikserver-creator-production-candidate]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: frikserver-image-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-test-publish:
+    if: github.ref == 'refs/heads/frikserver-creator-production-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/aktfrikshun/creator_frikshun:production-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build immutable image
+        run: docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/aktfrikshun/creator_frikshun" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Run offline synthetic tests
+        run: |
+          docker run --rm --network none -e DATABASE_URL=sqlite+pysqlite:///:memory: -e CREATOR_AUTH_REQUIRED=false "$IMAGE" python -m unittest discover -s tests
+      - name: Smoke actual HTTP endpoint with isolated PostgreSQL
+        run: |
+          set -euo pipefail
+          docker network create --internal creator-production-ci
+          trap 'docker rm -f creator-production-ci-app creator-production-ci-db >/dev/null 2>&1 || true; docker network rm creator-production-ci >/dev/null 2>&1 || true' EXIT
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          printf '::add-mask::%s\n' "$POSTGRES_PASSWORD"
+          export DATABASE_URL="postgresql+psycopg://ci:${POSTGRES_PASSWORD}@creator-production-ci-db:5432/creator_ci"
+          docker run -d --name creator-production-ci-db --network creator-production-ci -e POSTGRES_USER=ci -e POSTGRES_PASSWORD -e POSTGRES_DB=creator_ci postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+          for i in {1..30}; do docker exec creator-production-ci-db pg_isready -U ci -d creator_ci && break; sleep 2; done
+          docker exec creator-production-ci-db pg_isready -U ci -d creator_ci
+          docker run -d --name creator-production-ci-app --network creator-production-ci -e DATABASE_URL "$IMAGE"
+          for i in {1..30}; do
+            if docker exec creator-production-ci-app python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:5050/terms', timeout=3).status == 200"; then break; fi
+            sleep 2
+          done
+          docker exec -i creator-production-ci-app python - <<'PYCI'
+          import http.client
+          def status(path, method="GET"):
+              conn=http.client.HTTPConnection("127.0.0.1",5050,timeout=4)
+              conn.request(method,path)
+              response=conn.getresponse()
+              result=response.status
+              conn.close()
+              return result
+          assert status("/terms")==200
+          assert status("/") in (302,303)
+          assert status("/model-photo-upload")==404
+          assert status("/model-photo-upload","POST")==403
+          PYCI
+          # No integrations or network egress; prove the runtime guard rejects a live switch.
+          set +e
+          rejected=$(docker run --rm --network none -e DATABASE_URL=sqlite+pysqlite:///:memory: -e FANVUE_DRY_RUN=false "$IMAGE" 2>&1)
+          code=$?
+          set -e
+          [[ "$code" == 1 && "$rejected" == "BLOCKED private Creator startup: Every publishing adapter must remain dry-run" ]]
+      - name: Publish only after tests and smoke pass
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "Refusing to overwrite already published exact commit tag" >&2; exit 1
+          fi
+          docker push "$IMAGE" | tee "$RUNNER_TEMP/push.txt"
+          digest=$(awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/push.txt" | tail -1)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          actual=$(docker buildx imagetools inspect "$IMAGE" | awk '/^Digest:/ {print $2; exit}')
+          [[ "$actual" == "$digest" ]]
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" --arg image "${IMAGE%:*}" --arg digest "$digest" '{repository:$repository,branch:$branch,commit:$commit,image:$image,digest:$digest,purpose:"private-production-candidate",tag:("production-"+$commit)}' > production-candidate.json
+      - name: Upload verified deployment candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frikserver-production-candidate-${{ github.sha }}
+          path: production-candidate.json
+          retention-days: 7
+          if-no-files-found: error

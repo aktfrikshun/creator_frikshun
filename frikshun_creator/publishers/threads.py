@@ -126,7 +126,7 @@ class ThreadsAdapter(PublisherAdapter):
                 status = self.wait_for_container(
                     creation_id,
                     attempts=max(180, self.status_attempts)
-                    if media_type == "CAROUSEL"
+                    if media_type in {"VIDEO", "CAROUSEL"}
                     else None,
                 )
                 if status.get("status") != "FINISHED":

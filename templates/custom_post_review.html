@@ -29,7 +29,10 @@
       .status { border: 1px solid #496250; border-radius: 999px; padding: 4px 9px; color: #bce6c9; font-size: 12px; }
       label { display: grid; gap: 6px; margin-top: 10px; color: #ccc5bb; font-weight: 700; }
       textarea, input[type="text"] { width: 100%; border: 1px solid #414650; border-radius: 9px; padding: 11px 12px; background: #101114; color: #fff; font: inherit; }
+      input[type="file"] { width: 100%; border: 1px solid #414650; border-radius: 9px; padding: 11px 12px; background: #101114; color: #fff; font: inherit; }
       textarea { min-height: 150px; resize: vertical; line-height: 1.5; }
+      .media-editor { padding: 18px; border: 1px solid #343841; border-radius: 16px; background: #181a1f; }
+      .media-editor p { margin: 6px 0 0; color: #aaa39a; font-size: 13px; line-height: 1.45; }
       .publish-choice { display: flex; gap: 9px; align-items: center; margin: 0; }
       .actions { position: sticky; bottom: 12px; display: flex; flex-wrap: wrap; gap: 10px; padding: 14px; border: 1px solid #494e59; border-radius: 14px; background: rgba(24, 26, 31, .96); box-shadow: 0 10px 30px #0008; }
       button { border: 0; border-radius: 999px; padding: 12px 18px; background: #343841; color: #fff; font: inherit; font-weight: 850; cursor: pointer; }
@@ -76,10 +79,21 @@
               {% endif %}
             {% endfor %}
           </div>
-          <div>{{ media_items|length }} attachment{% if media_items|length != 1 %}s{% endif %} · The first is primary.<br><br>{{ artifact.summary }}</div>
+          <div>
+            {{ media_items|length }} attachment{% if media_items|length != 1 %}s{% endif %} · The first is primary.
+            {% if media_items %}<br>Primary: {{ media_items[0].original_filename }}{% endif %}
+            <br><br>{{ artifact.summary }}
+          </div>
         </aside>
 
-        <form method="post">
+        <form method="post" enctype="multipart/form-data">
+          <section class="media-editor">
+            <label>
+              Replace primary attachment
+              <input type="file" name="replacement_media" accept="image/*,video/*">
+            </label>
+            <p>Choose an image here to replace a failed video, then save or publish. Platforms already published stay protected; only checked, unpublished destinations are retried.</p>
+          </section>
           {% for platform in platforms %}
             {% set draft = drafts.get(platform) %}
             {% if draft %}

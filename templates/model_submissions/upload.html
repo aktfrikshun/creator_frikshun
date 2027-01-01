@@ -1,0 +1,41 @@
+{% extends "model_submissions/base.html" %}
+{% block title %}Send your photos{% endblock %}
+{% block introduction %}
+<p>Send your high-resolution originals to the FrikShun team for private review.</p>
+{% endblock %}
+{% block content %}
+{% if receipt %}
+  <section class="notice" aria-labelledby="received">
+    <h2 id="received">Photos received</h2>
+    <p class="receipt">Save your receipt number <strong>{{ receipt }}</strong>.</p>
+    <a href="{{ url_for('.upload') }}">Send another batch</a>
+  </section>
+{% else %}
+  {% if error %}<p class="notice error" role="alert">{{ error }} Select your photos again before retrying.</p>{% endif %}
+  <form method="post" action="{{ url_for('.upload') }}" enctype="multipart/form-data">
+    <div>
+      <label for="name">Model or professional name</label>
+      <input id="name" name="name" autocomplete="name" maxlength="120" value="{{ values.get('name', '') }}" required>
+    </div>
+    <div>
+      <label for="email">Contact email</label>
+      <input type="email" id="email" name="email" autocomplete="email" maxlength="254" value="{{ values.get('email', '') }}" required>
+    </div>
+    <div>
+      <label for="photos">Original photos</label>
+      <small id="limits">Choose up to {{ max_photos }} JPEG, PNG or WebP photos. {{ max_photo_mb }} MB per file and {{ max_batch_mb }} MB per submission. Up to 64 megapixels per photo.</small>
+      <input type="file" name="photos" id="photos" accept="image/jpeg,image/png,image/webp" aria-describedby="limits" multiple required>
+    </div>
+    <div>
+      <label for="notes">Notes and photo credits (optional)</label>
+      <textarea id="notes" name="notes" rows="3" maxlength="2000">{{ values.get('notes', '') }}</textarea>
+    </div>
+    <label class="permission">
+      <input type="checkbox" name="permission" value="yes" required>
+      <span>I have permission from the rights holders and people pictured to share these photos with FrikShun for private review.</span>
+    </label>
+    <button type="submit">Send photos</button>
+  </form>
+{% endif %}
+<p><a href="{{ url_for('creator.privacy') }}">Privacy policy</a> · <a href="{{ url_for('creator.acceptable_use') }}">Acceptable use</a></p>
+{% endblock %}

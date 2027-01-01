@@ -43,14 +43,27 @@ class DailyFragmentReadinessTest(unittest.TestCase):
         checker = DailyFragmentReadinessChecker(app)
 
         with app.app_context(), \
+            patch("frikshun_creator.services.daily_fragment_readiness.boto3.Session") as aws_session, \
             patch.object(checker, "check_facebook_remote", return_value=SimpleNamespace(name="facebook_remote", ok=True, detail="ready")), \
             patch.object(checker, "check_instagram_remote", return_value=SimpleNamespace(name="instagram_remote", ok=True, detail="ready")), \
             patch.object(checker, "check_threads_remote", return_value=SimpleNamespace(name="threads_remote", ok=True, detail="ready")), \
             patch("frikshun_creator.services.daily_fragment_readiness.XAdapter.verify_identity", return_value={"data": {"id": "1", "username": "chloekatastroph"}}), \
             patch("frikshun_creator.services.fanvue_oauth.FanvueOAuth.access_token", return_value="fanvue-token"):
+            aws_session.return_value.get_credentials.return_value = object()
             checks = checker.run()
 
         self.assertTrue(all(check.ok for check in checks), checks)
+
+    def test_s3_flags_missing_sdk_credentials(self):
+        app = self.make_app()
+        checker = DailyFragmentReadinessChecker(app)
+
+        with patch("frikshun_creator.services.daily_fragment_readiness.boto3.Session") as aws_session:
+            aws_session.return_value.get_credentials.return_value = None
+            check = checker.check_s3()
+
+        self.assertFalse(check.ok)
+        self.assertIn("credentials are missing", check.detail)
 
     def test_run_flags_missing_openai_key(self):
         app = self.make_app(OPENAI_API_KEY="")
@@ -58,6 +71,7 @@ class DailyFragmentReadinessTest(unittest.TestCase):
 
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False), \
             app.app_context(), \
+            patch("frikshun_creator.services.daily_fragment_readiness.boto3.Session"), \
             patch.object(checker, "check_facebook_remote", return_value=SimpleNamespace(name="facebook_remote", ok=True, detail="ready")), \
             patch.object(checker, "check_instagram_remote", return_value=SimpleNamespace(name="instagram_remote", ok=True, detail="ready")), \
             patch.object(checker, "check_threads_remote", return_value=SimpleNamespace(name="threads_remote", ok=True, detail="ready")), \
@@ -74,6 +88,7 @@ class DailyFragmentReadinessTest(unittest.TestCase):
         checker = DailyFragmentReadinessChecker(app)
 
         with app.app_context(), \
+            patch("frikshun_creator.services.daily_fragment_readiness.boto3.Session"), \
             patch.object(checker, "check_facebook_remote", return_value=SimpleNamespace(name="facebook_remote", ok=True, detail="ready")), \
             patch.object(checker, "check_instagram_remote", return_value=SimpleNamespace(name="instagram_remote", ok=True, detail="ready")), \
             patch.object(checker, "check_threads_remote", return_value=SimpleNamespace(name="threads_remote", ok=True, detail="ready")), \

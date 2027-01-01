@@ -84,7 +84,10 @@ class FanvueAdapter(PublisherAdapter):
         part_size = int(upload.get("partSize") or path.stat().st_size)
         parts = self.upload_parts(path, upload_id, part_size)
         completed = self.api("PATCH", f"/media/uploads/{upload_id}", json={"parts": parts})
-        processed = self.wait_for_media(media_uuid)
+        processed = self.wait_for_media(
+            media_uuid,
+            attempts=max(180, self.status_attempts) if kind == "video" else None,
+        )
         if processed.get("status") != "ready":
             raise ValueError(
                 f"FanVue media processing ended with status {processed.get('status') or 'unknown'}."
@@ -118,13 +121,14 @@ class FanvueAdapter(PublisherAdapter):
                 parts.append({"ETag": response.headers.get("ETag", "").strip('"'), "PartNumber": part_number})
         return parts
 
-    def wait_for_media(self, media_uuid):
+    def wait_for_media(self, media_uuid, attempts=None):
+        attempts = attempts or self.status_attempts
         last = {}
-        for attempt in range(self.status_attempts):
+        for attempt in range(attempts):
             last = self.api("GET", f"/media/{media_uuid}")
             if last.get("status") in {"ready", "error"}:
                 return last
-            if attempt + 1 < self.status_attempts and self.status_delay:
+            if attempt + 1 < attempts and self.status_delay:
                 time.sleep(self.status_delay)
         return last
 

@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import mimetypes
 
+from ..legacy_paths import archive_root, studio_root
 from ..models import Artifact, PostDraft
 from .draft_generator import ArtifactDraftGenerator
 from .generation_context import load_generation_context
@@ -9,9 +10,9 @@ from .metadata_generator import ArtifactMetadataGenerator
 
 
 SAMPLE_ARTIFACTS = (
-    "/Users/allentaylor/src/frikshun_marketing/archives/chloe-katastrophe/social/instagram/first-post/chloe-first-instagram-portrait.png",
-    "/Users/allentaylor/src/frikshun_marketing/archives/chloe-katastrophe/social/keep-moving-release/keep-moving-teaser-001.wav",
-    "/Users/allentaylor/src/frikshun_marketing/archives/chloe-katastrophe/social/tiktok/touch-me-like-im-real/touch-me-like-im-real-tiktok-teaser-001.mp4",
+    str(archive_root() / 'social/instagram/first-post/chloe-first-instagram-portrait.png'),
+    str(archive_root() / 'social/keep-moving-release/keep-moving-teaser-001.wav'),
+    str(archive_root() / 'social/tiktok/touch-me-like-im-real/touch-me-like-im-real-tiktok-teaser-001.mp4'),
 )
 
 

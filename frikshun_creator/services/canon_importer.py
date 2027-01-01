@@ -3,11 +3,12 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
+from ..legacy_paths import archive_root, studio_root
 from ..models import CanonEntry
 
 
 DEFAULT_CANON_ROOT = Path(
-    "/Users/allentaylor/src/frikshun_marketing/archives/chloe-katastrophe"
+    str(archive_root())
 )
 
 DEFAULT_IMPORT_PATHS = (
@@ -22,10 +23,10 @@ DEFAULT_IMPORT_PATHS = (
 )
 
 DEFAULT_EXTRA_FILES = (
-    Path("/Users/allentaylor/src/frikshun_image_studio/AGENTS.md"),
-    Path("/Users/allentaylor/src/frikshun_image_studio/studio/chloe-model/appearance.md"),
+    Path(str(studio_root() / 'AGENTS.md')),
+    Path(str(studio_root() / 'studio/chloe-model/appearance.md')),
     Path(
-        "/Users/allentaylor/src/frikshun_image_studio/studio/reference-packs/chloe_model_v1/MODEL_CARD.md"
+        str(studio_root() / 'studio/reference-packs/chloe_model_v1/MODEL_CARD.md')
     ),
 )
 

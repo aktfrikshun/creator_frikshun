@@ -3,12 +3,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 
+from ..legacy_paths import archive_root, studio_root
 from ..models import Artifact, PostDraft
 from .text import compact_tags
 
 
 DEFAULT_SOCIAL_ROOT = Path(
-    "/Users/allentaylor/src/frikshun_marketing/archives/chloe-katastrophe/social"
+    str(archive_root() / 'social')
 )
 
 

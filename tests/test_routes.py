@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from frikshun_creator import create_app
 from frikshun_creator.db import get_session
 from frikshun_creator.models import (
-    Artifact, EngagementSenderPolicy, MetricsPollRun, PostDraft, PostInteraction, PostMetricSnapshot, PostPublication
+    Artifact, CanonEntry, EngagementSenderPolicy, MetricsPollRun, PlatformAccount, PostDraft,
+    PostInteraction, PostMetricSnapshot, PostPublication, RemoteContent,
 )
 
 
@@ -24,6 +25,7 @@ class RoutesTest(unittest.TestCase):
                 "DATABASE_URL": "sqlite+pysqlite:///:memory:",
                 "AUTO_CREATE_TABLES": True,
                 "UPLOAD_FOLDER": self.uploads.name,
+                "CHLOE_MARKETING_ARCHIVE_ROOT": f"{self.uploads.name}/marketing-archive",
                 "MEDIA_ANALYZER_PROVIDER": "local",
                 "CUSTOM_POST_PUBLISH_SYNC": True,
                 "THREADS_APP_ID": "threads-app",
@@ -73,7 +75,7 @@ class RoutesTest(unittest.TestCase):
     def test_google_auth_protects_creator_and_metrics_but_not_legal_pages(self):
         self.app.config.update(
             CREATOR_AUTH_REQUIRED=True,
-            GOOGLE_ALLOWED_EMAILS="aktfrikshun@gmail.com",
+            GOOGLE_ALLOWED_EMAILS="fixture3@example.invalid",
         )
 
         for path in ("/", "/metrics"):
@@ -91,10 +93,10 @@ class RoutesTest(unittest.TestCase):
     def test_google_auth_allows_allowlisted_session(self):
         self.app.config.update(
             CREATOR_AUTH_REQUIRED=True,
-            GOOGLE_ALLOWED_EMAILS="aktfrikshun@gmail.com",
+            GOOGLE_ALLOWED_EMAILS="fixture3@example.invalid",
         )
         with self.client.session_transaction() as session:
-            session["creator_user"] = {"email": "aktfrikshun@gmail.com", "name": "Allen"}
+            session["creator_user"] = {"email": "fixture3@example.invalid", "name": "Allen"}
 
         self.assertEqual(200, self.client.get("/").status_code)
         metrics = self.client.get("/metrics")
@@ -428,6 +430,60 @@ class RoutesTest(unittest.TestCase):
                     item["media_content_type"]
                     for item in artifact.generated_metadata["additional_media"]
                 ],
+            )
+
+    def test_failed_custom_post_video_can_be_replaced_with_an_image(self):
+        response = self.client.post(
+            "/custom-posts",
+            data={
+                "media": (BytesIO(b"long video"), "release.mp4", "video/mp4"),
+                "source_text": "A release escaped the archive.",
+                "title": "Editable release",
+            },
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertEqual(200, response.status_code)
+
+        with self.app.app_context():
+            session = get_session()
+            artifact = session.query(Artifact).filter_by(title="Editable release").one()
+            artifact_id = artifact.id
+            next(
+                draft for draft in artifact.post_drafts if draft.platform == "x"
+            ).status = "failed"
+            session.commit()
+
+        response = self.client.post(
+            f"/custom-posts/{artifact_id}/save",
+            data={
+                "replacement_media": (
+                    BytesIO(b"fallback image"),
+                    "fallback.jpg",
+                    "image/jpeg",
+                ),
+            },
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"fallback.jpg", response.data)
+
+        with self.app.app_context():
+            artifact = get_session().get(Artifact, artifact_id)
+            self.assertEqual("image/jpeg", artifact.media_content_type)
+            self.assertEqual("image", artifact.artifact_type)
+            self.assertEqual(
+                "release.mp4",
+                artifact.generated_metadata["media_history"][-1]["original_filename"],
+            )
+            self.assertEqual(
+                "draft",
+                next(
+                    draft.status
+                    for draft in artifact.post_drafts
+                    if draft.platform == "x"
+                ),
             )
 
     def test_instagram_dry_run_publishes_public_jpeg_draft(self):
@@ -844,6 +900,28 @@ class RoutesTest(unittest.TestCase):
         self.assertIn(b"Powder Signal", response.data)
         self.assertIn(b"1 post found", response.data)
 
+    def test_post_library_paginates_ten_posts_and_preserves_filters(self):
+        with self.app.app_context():
+            session = get_session()
+            for number in range(12):
+                artifact = Artifact(title=f"Paged Signal {number:02d}")
+                session.add(artifact)
+                session.add(PostDraft(artifact=artifact, platform="x", caption="pagination-marker"))
+            session.commit()
+
+        first = self.client.get("/?q=pagination-marker&platform=x")
+        self.assertEqual(200, first.status_code)
+        self.assertEqual(10, first.data.count(b'class="post-card"'))
+        self.assertIn(b"12 posts found", first.data)
+        self.assertIn(b"q=pagination-marker", first.data)
+        self.assertIn(b"platform=x", first.data)
+        self.assertIn(b"page=2", first.data)
+
+        second = self.client.get("/?q=pagination-marker&platform=x&page=2")
+        self.assertEqual(200, second.status_code)
+        self.assertEqual(2, second.data.count(b'class="post-card"'))
+        self.assertIn(b'aria-current="page">2</span>', second.data)
+
     def test_post_library_filters_by_post_family(self):
         with self.app.app_context():
             session = get_session()
@@ -878,9 +956,9 @@ class RoutesTest(unittest.TestCase):
         response = self.client.post("/daily-fragments/generate", follow_redirects=True)
 
         self.assertEqual(200, response.status_code)
-        self.assertIn(b"automatically selected post run has started", response.data)
+        self.assertIn(b"automatically selected auto draft has started", response.data)
         command = popen.call_args.args[0]
-        self.assertEqual("run-daily-fragment-autopilot", command[-1])
+        self.assertEqual("generate-daily-fragment-run", command[-1])
 
     @patch("frikshun_creator.routes.subprocess.Popen")
     def test_generate_daily_fragment_passes_selected_family(self, popen):
@@ -891,7 +969,7 @@ class RoutesTest(unittest.TestCase):
         )
 
         self.assertEqual(200, response.status_code)
-        self.assertIn(b"travel post run has started", response.data)
+        self.assertIn(b"travel auto draft has started", response.data)
         command = popen.call_args.args[0]
         self.assertEqual(["--family", "travel"], command[-2:])
 
@@ -904,9 +982,136 @@ class RoutesTest(unittest.TestCase):
         )
 
         self.assertEqual(200, response.status_code)
-        self.assertIn(b"beautiful fantasy art post run has started", response.data)
+        self.assertIn(b"beautiful fantasy art auto draft has started", response.data)
         command = popen.call_args.args[0]
         self.assertEqual(["--family", "fantasy_art"], command[-2:])
+
+    def test_post_library_offers_auto_draft_family_selection(self):
+        response = self.client.get("/")
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"Auto Draft Post", response.data)
+        self.assertIn(b'name="family"', response.data)
+        self.assertIn(b'value="philosophy"', response.data)
+        self.assertIn(b'value="fantasy_art"', response.data)
+
+    def test_post_library_can_delete_unpublished_draft_post_with_confirmation(self):
+        with self.app.app_context():
+            session = get_session()
+            artifact = Artifact(
+                title="Disposable Draft",
+                generated_metadata={"workflow": "custom_post_v1"},
+            )
+            session.add(artifact)
+            session.flush()
+            session.add(PostDraft(artifact=artifact, platform="x", caption="Still a draft?"))
+            session.commit()
+            artifact_id = artifact.id
+
+        listing = self.client.get("/")
+        self.assertIn(f'/posts/{artifact_id}/delete-draft'.encode(), listing.data)
+        self.assertIn(b"Delete this draft post?", listing.data)
+
+        response = self.client.post(
+            f"/posts/{artifact_id}/delete-draft",
+            follow_redirects=True,
+        )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"Disposable Draft", response.data)
+        self.assertIn(b"deleted", response.data)
+        with self.app.app_context():
+            session = get_session()
+            deleted = session.get(Artifact, artifact_id)
+            self.assertTrue(deleted.archived)
+            self.assertTrue(deleted.post_drafts[0].archived)
+
+    def test_delete_draft_post_rejects_post_with_publication_history(self):
+        with self.app.app_context():
+            session = get_session()
+            artifact = Artifact(title="Published History")
+            draft = PostDraft(artifact=artifact, platform="x", caption="Already sent?", status="draft")
+            session.add(artifact)
+            session.flush()
+            session.add(PostPublication(
+                post_draft=draft,
+                platform="x",
+                status="published",
+                external_post_id="post-1",
+            ))
+            session.commit()
+            artifact_id = artifact.id
+
+        response = self.client.post(
+            f"/posts/{artifact_id}/delete-draft",
+            follow_redirects=True,
+        )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"Only unpublished draft posts can be deleted", response.data)
+        with self.app.app_context():
+            self.assertFalse(get_session().get(Artifact, artifact_id).archived)
+
+    def test_post_library_can_permanently_delete_published_local_record_only(self):
+        with self.app.app_context():
+            session = get_session()
+            account = PlatformAccount(platform="facebook", handle="chlokat.fans")
+            artifact = Artifact(title="Local Cleanup Candidate")
+            draft = PostDraft(
+                artifact=artifact,
+                platform="facebook",
+                caption="Already published",
+                status="published",
+            )
+            publication = PostPublication(
+                post_draft=draft,
+                platform="facebook",
+                status="published",
+                external_post_id="facebook-post-42",
+            )
+            publication.metric_snapshots.append(
+                PostMetricSnapshot(platform="facebook", external_post_id="facebook-post-42")
+            )
+            publication.interactions.append(
+                PostInteraction(
+                    platform="facebook",
+                    external_id="comment-42",
+                    external_post_id="facebook-post-42",
+                    body="A public reply",
+                )
+            )
+            remote = RemoteContent(
+                platform_account=account,
+                post_publication=publication,
+                external_content_id="facebook-post-42",
+            )
+            session.add_all([artifact, account, remote])
+            session.commit()
+            artifact_id = artifact.id
+            draft_id = draft.id
+            publication_id = publication.id
+            remote_id = remote.id
+
+        listing = self.client.get("/")
+        self.assertIn(f'/posts/{artifact_id}/delete-local'.encode(), listing.data)
+        self.assertIn(b"It will NOT delete anything from Facebook", listing.data)
+
+        response = self.client.post(
+            f"/posts/{artifact_id}/delete-local",
+            follow_redirects=True,
+        )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"permanently deleted", response.data)
+        self.assertIn(b"No published platform content was changed", response.data)
+        with self.app.app_context():
+            session = get_session()
+            self.assertIsNone(session.get(Artifact, artifact_id))
+            self.assertIsNone(session.get(PostDraft, draft_id))
+            self.assertIsNone(session.get(PostPublication, publication_id))
+            saved_remote = session.get(RemoteContent, remote_id)
+            self.assertIsNotNone(saved_remote)
+            self.assertIsNone(saved_remote.post_publication_id)
 
     @patch("frikshun_creator.routes.subprocess.Popen")
     def test_publish_daily_fragment_starts_saved_run_publisher(self, popen):
@@ -1229,6 +1434,141 @@ class RoutesTest(unittest.TestCase):
             self.assertTrue(policy.blocked)
             self.assertFalse(policy.auto_approve)
             self.assertEqual("sender_blocked", interaction.reply_status)
+
+    def test_daily_fragment_can_be_classified_and_pushed_to_archive(self):
+        with self.app.app_context():
+            session = get_session()
+            artifact = Artifact(
+                title="Questions from the Echo — Continuity",
+                summary="If memory changes, which part of me remains the witness?",
+                lore_text="If memory changes, which part of me remains the witness?",
+                fragment_code="daily-fragment-run-archive-test",
+                content_tags=["philosophy", "identity"],
+                generated_metadata={"local_date": "2026-08-04"},
+            )
+            session.add(artifact)
+            session.commit()
+            artifact_id = artifact.id
+
+        response = self.client.post(
+            f"/posts/{artifact_id}/categorize",
+            data={
+                "record_type": "context",
+                "topics": "identity, continuity, identity",
+                "canonical_status": "accepted_model",
+                "context_note": "An open philosophical frame, not proof of a soul model.",
+                "usable_in_generation": "1",
+            },
+            follow_redirects=True,
+        )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"Archive context note created", response.data)
+        self.assertIn("Current category · Context note".encode(), response.data)
+        self.assertIn(b"identity, continuity", response.data)
+        self.assertIn(b"An open philosophical frame, not proof of a soul model.", response.data)
+        self.assertIn(b'value="context" data-description=', response.data)
+        self.assertIn(b"selected>Context note", response.data)
+        archive_files = list((Path(self.uploads.name) / "marketing-archive/context/creator-notes").glob("*.md"))
+        self.assertEqual(1, len(archive_files))
+        text = archive_files[0].read_text()
+        self.assertIn("Status: Accepted Model", text)
+        self.assertIn("Topics: identity, continuity", text)
+        self.assertIn("Generation eligible: yes", text)
+        with self.app.app_context():
+            session = get_session()
+            entry = session.query(CanonEntry).one()
+            self.assertEqual("reference", entry.canonical_status)
+            self.assertTrue(entry.usable_in_generation)
+            artifact = session.get(Artifact, artifact_id)
+            self.assertIn("context", artifact.generated_metadata["archive_promotions"])
+
+    def test_published_post_has_independent_categorization_page(self):
+        with self.app.app_context():
+            session = get_session()
+            artifact = Artifact(
+                title="Published signal",
+                summary="A signal that is already live.",
+                content_tags=["lifestyle"],
+            )
+            draft = PostDraft(
+                artifact=artifact,
+                platform="facebook",
+                caption="Already published.",
+                status="published",
+            )
+            session.add(
+                PostPublication(
+                    post_draft=draft,
+                    platform="facebook",
+                    status="published",
+                    external_post_id="published-categorization-test",
+                )
+            )
+            session.commit()
+            artifact_id = artifact.id
+
+        library = self.client.get("/")
+        self.assertIn(f'/posts/{artifact_id}/categorize'.encode(), library.data)
+        response = self.client.get(f"/posts/{artifact_id}/categorize")
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"Content categorization", response.data)
+        self.assertIn(b"Published \xc2\xb7 facebook", response.data)
+        self.assertIn(b"Save and push to archive", response.data)
+
+    def test_unapproved_archive_status_is_automatically_excluded_from_generation(self):
+        with self.app.app_context():
+            session = get_session()
+            artifact = Artifact(
+                title="Unresolved signal",
+                summary="Something uncertain.",
+                fragment_code="daily-fragment-run-unresolved-test",
+            )
+            session.add(artifact)
+            session.commit()
+            artifact_id = artifact.id
+
+        response = self.client.post(
+            f"/posts/{artifact_id}/categorize",
+            data={
+                "record_type": "canon",
+                "topics": "memory",
+                "canonical_status": "unresolved_mystery",
+                "usable_in_generation": "1",
+            },
+            follow_redirects=True,
+        )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"Archive canon proposal created", response.data)
+        archive_files = list((Path(self.uploads.name) / "marketing-archive/canon/creator-promotions").glob("*.md"))
+        self.assertEqual(1, len(archive_files))
+        self.assertIn("Generation eligible: no", archive_files[0].read_text())
+        with self.app.app_context():
+            entry = get_session().query(CanonEntry).one()
+            self.assertFalse(entry.usable_in_generation)
+
+    def test_archive_topics_accept_hashtag_separated_values(self):
+        from frikshun_creator.services.archive_promotion import ArchivePromotionService
+
+        self.assertEqual(
+            ["FrozenLake", "FineArtPhotography", "Ethereal"],
+            ArchivePromotionService.clean_topics(
+                "FrozenLake#FineArtPhotography#Ethereal"
+            ),
+        )
+        self.assertEqual(
+            ["FrozenLake", "FineArtPhotography", "MemoryPreservation"],
+            ArchivePromotionService.clean_topics(
+                "#FrozenLake #FineArtPhotography #MemoryPreservation"
+            ),
+        )
+        self.assertEqual(
+            ["frozen lake", "fine art photography", "memory preservation"],
+            ArchivePromotionService.clean_topics(
+                "frozen lake, fine art photography, memory preservation"
+            ),
+        )
 
 
 if __name__ == "__main__":

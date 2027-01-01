@@ -1,0 +1,22 @@
+{% extends "model_submissions/base.html" %}
+{% block title %}Model photo inbox{% endblock %}
+{% block introduction %}
+<p><a href="{{ url_for('creator.index') }}">Creator OS</a> · <a href="{{ url_for('.upload') }}">Public upload form</a></p>
+{% endblock %}
+{% block content %}
+{% for entry in entries %}
+  <article>
+    <h2>{{ entry.name }}</h2>
+    <p>{{ entry.email }} · <time datetime="{{ entry.received_at }}">{{ entry.received_at[:10] }}</time></p>
+    <p class="receipt">Receipt {{ entry.receipt }}</p>
+    {% if entry.notes %}<p class="notes">{{ entry.notes }}</p>{% endif %}
+    <ul>
+      {% for photo in entry.files %}
+        <li><a href="{{ url_for('.download', receipt=entry.receipt, index=loop.index) }}">{{ photo.name }}</a> · {{ photo.width }} × {{ photo.height }} · {{ '%.1f' | format(photo.size / 1048576) }} MB</li>
+      {% endfor %}
+    </ul>
+  </article>
+{% else %}
+  <p>No photo submissions yet.</p>
+{% endfor %}
+{% endblock %}

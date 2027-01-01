@@ -92,6 +92,7 @@
       .hero h2 { max-width: 650px; margin: 0; font: 500 clamp(34px, 5vw, 58px)/1.02 Georgia, serif; letter-spacing: -.025em; }
       .hero-copy { max-width: 610px; margin: 18px 0 0; color: #cfc5be; line-height: 1.65; }
 
+      .hero-actions { display: flex; align-items: flex-end; gap: 12px; position: relative; z-index: 1; }
       .generate { display: grid; gap: 10px; min-width: 220px; margin: 0; position: relative; z-index: 1; }
       .generate label { color: #cfc5be; font-size: 12px; font-weight: 750; letter-spacing: .04em; }
       .generate select {
@@ -165,6 +166,10 @@
       .searchbar button { border: 0; border-radius: 10px; padding: 0 18px; color: #fff; background: var(--night); font-weight: 750; cursor: pointer; }
 
       .post-list { display: grid; gap: 14px; margin-top: 18px; }
+      .pagination { display:flex; justify-content:center; align-items:center; flex-wrap:wrap; gap:8px; margin-top:22px; }
+      .pagination a,.pagination span { min-width:38px; padding:9px 11px; border:1px solid var(--line); border-radius:10px; text-align:center; text-decoration:none; background:var(--surface); }
+      .pagination .current { color:#fff; border-color:var(--night); background:var(--night); font-weight:800; }
+      .pagination .disabled { color:#aaa29c; background:#eee8e1; }
       .post-card {
         display: grid;
         grid-template-columns: 148px minmax(0, 1fr);
@@ -200,6 +205,8 @@
       .action:hover { background: #e8e0d7; }
       .action.strong { color: #fff; background: var(--accent); }
       .action.complete { color: var(--success); background: #eef7f1; cursor: default; }
+      .action.danger { color: #922c39; border: 1px solid #e5bec4; background: #fff1f3; }
+      .action.danger:hover { background: #f9dfe3; }
 
       .empty { padding: 56px 24px; border: 1px dashed #cfc5ba; border-radius: 18px; text-align: center; color: var(--muted); background: rgba(255,255,255,.35); }
       .empty h3 { margin: 0 0 8px; color: var(--ink); font: 500 22px Georgia, serif; }
@@ -211,6 +218,8 @@
         .masthead, .library-head { align-items: flex-start; }
         .nav { display: none; }
         .hero { grid-template-columns: 1fr; padding: 30px 24px; }
+        .hero-actions { align-items: stretch; flex-wrap: wrap; }
+        .generate { flex: 1 1 220px; }
         .searchbar { grid-template-columns: 1fr 1fr; }
         .searchbar input { grid-column: 1 / -1; }
         .post-card { grid-template-columns: 100px minmax(0, 1fr); }
@@ -243,6 +252,7 @@
           <a href="{{ url_for('creator.index') }}">Posts</a>
           <a href="{{ url_for('creator.metrics_dashboard') }}">Metrics</a>
           <a href="{{ url_for('creator.manage_engagement') }}">Manage Engagement</a>
+          <a href="{{ url_for('model_submissions.inbox') }}">Model Photos</a>
           {% if session.get('creator_user') %}<a href="{{ url_for('creator.google_logout') }}">Sign out</a>{% endif %}
         </nav>
       </header>
@@ -253,7 +263,19 @@
           <h2 id="hero-title">Bring your own image and words.</h2>
           <p class="hero-copy">Creator OS curates platform-ready drafts for Facebook, Instagram, Threads, X, and FanVue. You review everything before it publishes.</p>
         </div>
-        <a class="primary" href="{{ url_for('creator.new_custom_post') }}">Create draft post</a>
+        <div class="hero-actions">
+          <a class="primary" href="{{ url_for('creator.new_custom_post') }}">Create Draft Post</a>
+          <form class="generate" action="{{ url_for('creator.generate_daily_fragment') }}" method="post">
+            <label for="auto-draft-family">Post family</label>
+            <select id="auto-draft-family" name="family">
+              <option value="">Automatic rotation</option>
+              {% for family_key, family_details in daily_post_families.items() %}
+                <option value="{{ family_key }}">{{ family_details[0] }}</option>
+              {% endfor %}
+            </select>
+            <button class="primary" type="submit">Auto Draft Post</button>
+          </form>
+        </div>
       </section>
 
       {% for category, message in get_flashed_messages(with_categories=true) %}
@@ -349,9 +371,21 @@
                   {% endfor %}
                 </div>
 
+                <div class="post-actions">
+                  <a class="action" href="{{ url_for('creator.categorize_post', artifact_id=post.id) }}">Categorize</a>
+                  <form action="{{ url_for('creator.delete_local_post', artifact_id=post.id) }}" method="post" onsubmit="return confirm('Permanently delete this post record from Creator OS? This removes its local drafts, publication history, metrics, and interactions. It will NOT delete anything from Facebook, Instagram, Threads, X, FanVue, or any other platform.');">
+                    <button class="action danger" type="submit">Delete local record</button>
+                  </form>
+                </div>
+
                 {% if post.generated_metadata.get('workflow') == 'custom_post_v1' %}
                   <div class="post-actions">
                     <a class="action strong" href="{{ url_for('creator.review_custom_post', artifact_id=post.id) }}">Review &amp; publish</a>
+                    {% if post.deletable_draft %}
+                      <form action="{{ url_for('creator.delete_draft_post', artifact_id=post.id) }}" method="post" onsubmit="return confirm('Delete this draft post? It will be removed from the post library.');">
+                        <button class="action" type="submit">Delete</button>
+                      </form>
+                    {% endif %}
                   </div>
                 {% elif is_daily %}
                   <div class="post-actions">
@@ -364,6 +398,11 @@
                     {% else %}
                       <form action="{{ url_for('creator.publish_daily_fragment', artifact_id=post.id) }}" method="post">
                         <button class="action strong" type="submit">Publish</button>
+                      </form>
+                    {% endif %}
+                    {% if post.deletable_draft %}
+                      <form action="{{ url_for('creator.delete_draft_post', artifact_id=post.id) }}" method="post" onsubmit="return confirm('Delete this draft post? It will be removed from the post library.');">
+                        <button class="action" type="submit">Delete</button>
                       </form>
                     {% endif %}
                     <a class="action" href="{{ url_for('creator.daily_fragment_manual_posting_kit', artifact_id=post.id) }}">Download posting kit</a>
@@ -379,6 +418,20 @@
             </div>
           {% endfor %}
         </div>
+        {% if total_pages > 1 %}
+          <nav class="pagination" aria-label="Post library pages">
+            {% if page > 1 %}
+              <a href="{{ url_for('creator.index', q=search, family=selected_family, platform=selected_platform, status=selected_status, page=page - 1) }}" rel="prev">Previous</a>
+            {% else %}<span class="disabled">Previous</span>{% endif %}
+            {% for page_number in range(1, total_pages + 1) %}
+              {% if page_number == page %}<span class="current" aria-current="page">{{ page_number }}</span>
+              {% else %}<a href="{{ url_for('creator.index', q=search, family=selected_family, platform=selected_platform, status=selected_status, page=page_number) }}">{{ page_number }}</a>{% endif %}
+            {% endfor %}
+            {% if page < total_pages %}
+              <a href="{{ url_for('creator.index', q=search, family=selected_family, platform=selected_platform, status=selected_status, page=page + 1) }}" rel="next">Next</a>
+            {% else %}<span class="disabled">Next</span>{% endif %}
+          </nav>
+        {% endif %}
       </section>
 
       <footer>

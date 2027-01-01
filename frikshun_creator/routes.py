@@ -26,9 +26,15 @@ from .models import (
     PostMetricSnapshot,
     PostPublication,
     RemoteContent,
+    FanFragmentIngestion,
 )
 from .publishers import FacebookAdapter, InstagramAdapter, ThreadsAdapter, XAdapter, FanvueAdapter
 from .services.canon_importer import CanonImporter
+from .services.archive_promotion import (
+    ArchivePromotionService,
+    CANON_STATUSES,
+    RECORD_TYPES,
+)
 from .services.custom_post_curator import CUSTOM_POST_PLATFORMS, CustomPostCurator
 from .services.analytics_accounts import synchronize_account_registry
 from .services.account_analytics_runner import AccountAnalyticsRunner
@@ -39,6 +45,14 @@ from .services.google_oauth import GoogleOAuth
 from .services.fanvue_oauth import FanvueOAuth
 from .services.media_analyzer import MediaAnalyzer
 from .services.metadata_generator import ArtifactMetadataGenerator
+from .services.fan_fragment_ingestion import (
+    EnvelopeError,
+    MAX_ENVELOPE_BYTES,
+    authorized_request,
+    build_ingestion,
+    store_uploaded_media,
+    validate_envelope,
+)
 from .services.post_metrics import PostMetricsPoller, latest_snapshot_by_publication
 from .services.post_media import artifact_media_items
 from .services.post_preview import apply_review_form, platform_summary
@@ -83,6 +97,8 @@ PUBLIC_ENDPOINTS = {
     "creator.tiktok_oauth_callback",
     "creator.fanvue_oauth_callback",
     "creator.threads_oauth_callback",
+    "creator.ingest_fan_fragment",
+    "creator.upload_fan_fragment_media",
 }
 
 
@@ -183,6 +199,194 @@ def privacy():
 @bp.get("/acceptable-use")
 def acceptable_use():
     return render_template("legal/acceptable_use.html")
+
+
+def fan_fragment_api_error(message, status):
+    return {"error": message, "request_id": request.headers.get("X-Request-ID", "")}, status
+
+
+@bp.post("/api/v1/intake/fan-fragments")
+def ingest_fan_fragment():
+    if not authorized_request(request.headers.get("Authorization")):
+        return fan_fragment_api_error("Unauthorized.", 401)
+    if request.content_length and request.content_length > MAX_ENVELOPE_BYTES:
+        return fan_fragment_api_error("Request body is too large.", 413)
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if not idempotency_key or len(idempotency_key) > 160:
+        return fan_fragment_api_error("A valid Idempotency-Key header is required.", 422)
+    try:
+        validated = validate_envelope(request.get_json(silent=True))
+    except EnvelopeError as error:
+        return fan_fragment_api_error(str(error), 422)
+    db_session = get_session()
+    existing = (
+        db_session.query(FanFragmentIngestion)
+        .filter(FanFragmentIngestion.idempotency_key == idempotency_key)
+        .first()
+    )
+    if existing:
+        if existing.source_submission_id != validated["source_submission_id"]:
+            return fan_fragment_api_error("Idempotency key conflicts with another submission.", 409)
+        return {
+            "ingestion_id": existing.ingestion_id,
+            "source_submission_id": existing.source_submission_id,
+            "status": existing.status,
+        }, 202
+    source_existing = (
+        db_session.query(FanFragmentIngestion)
+        .filter(FanFragmentIngestion.source_submission_id == validated["source_submission_id"])
+        .first()
+    )
+    if source_existing:
+        return fan_fragment_api_error("Source submission was already ingested.", 409)
+    ingestion = build_ingestion(validated, idempotency_key)
+    db_session.add(ingestion)
+    db_session.commit()
+    return {
+        "ingestion_id": ingestion.ingestion_id,
+        "source_submission_id": ingestion.source_submission_id,
+        "status": ingestion.status,
+    }, 202
+
+
+@bp.post("/api/v1/intake/fan-fragments/<ingestion_id>/media/<media_id>")
+def upload_fan_fragment_media(ingestion_id, media_id):
+    if not authorized_request(request.headers.get("Authorization")):
+        return fan_fragment_api_error("Unauthorized.", 401)
+    db_session = get_session()
+    ingestion = (
+        db_session.query(FanFragmentIngestion)
+        .filter(FanFragmentIngestion.ingestion_id == ingestion_id)
+        .first()
+    )
+    if not ingestion:
+        return fan_fragment_api_error("Ingestion not found.", 404)
+    expected = next(
+        (item for item in (ingestion.attachment_manifest or []) if item["media_id"] == media_id),
+        None,
+    )
+    if not expected:
+        return fan_fragment_api_error("Media is not present in the ingestion manifest.", 404)
+    try:
+        medium, created = store_uploaded_media(
+            db_session, ingestion, expected, request.files.get("media")
+        )
+        db_session.commit()
+    except EnvelopeError as error:
+        db_session.rollback()
+        return fan_fragment_api_error(str(error), 422)
+    return {
+        "ingestion_id": ingestion.ingestion_id,
+        "media_id": medium.media_id,
+        "status": ingestion.status,
+    }, 201 if created else 200
+
+
+@bp.get("/fan-fragment-inbox")
+def fan_fragment_inbox():
+    ingestions = (
+        get_session()
+        .query(FanFragmentIngestion)
+        .order_by(FanFragmentIngestion.created_at.desc())
+        .all()
+    )
+    return render_template("fan_fragment_inbox.html", ingestions=ingestions)
+
+
+@bp.get("/fan-fragment-inbox/<ingestion_id>")
+def fan_fragment_inbox_show(ingestion_id):
+    ingestion = (
+        get_session()
+        .query(FanFragmentIngestion)
+        .filter(FanFragmentIngestion.ingestion_id == ingestion_id)
+        .first()
+    )
+    if not ingestion:
+        abort(404)
+    return render_template("fan_fragment_inbox_show.html", ingestion=ingestion)
+
+
+@bp.get("/fan-fragment-inbox/<ingestion_id>/media/<media_id>")
+def fan_fragment_inbox_media(ingestion_id, media_id):
+    ingestion = (
+        get_session()
+        .query(FanFragmentIngestion)
+        .filter(FanFragmentIngestion.ingestion_id == ingestion_id)
+        .first()
+    )
+    if not ingestion:
+        abort(404)
+    medium = next((item for item in ingestion.media if item.media_id == media_id), None)
+    if not medium or not Path(medium.storage_path).is_file():
+        abort(404)
+    return send_file(
+        medium.storage_path,
+        mimetype=medium.content_type,
+        as_attachment=True,
+        download_name=medium.filename,
+    )
+
+
+@bp.post("/fan-fragment-inbox/<ingestion_id>/import")
+def import_fan_fragment(ingestion_id):
+    db_session = get_session()
+    ingestion = (
+        db_session.query(FanFragmentIngestion)
+        .filter(FanFragmentIngestion.ingestion_id == ingestion_id)
+        .first()
+    )
+    if not ingestion:
+        abort(404)
+    if ingestion.imported_artifact_id:
+        flash("This contribution was already imported.", "error")
+        return redirect(url_for("creator.fan_fragment_inbox_show", ingestion_id=ingestion_id))
+    if ingestion.status != "staged":
+        flash("All manifested media must arrive before import.", "error")
+        return redirect(url_for("creator.fan_fragment_inbox_show", ingestion_id=ingestion_id))
+    media = list(ingestion.media)
+    primary = media[0] if media else None
+    artifact = Artifact(
+        title=ingestion.title,
+        artifact_type=(primary.content_type.split("/", 1)[0] if primary else "text"),
+        summary=ingestion.candidate_text,
+        lore_text="",
+        visibility="private",
+        canonical_status="proposed_artifact",
+        source_notes=(
+            f"Fan contribution {ingestion.source_submission_id}; "
+            f"Creator ingestion {ingestion.ingestion_id}. {ingestion.provenance_summary}"
+        ),
+        original_filename=primary.filename if primary else "",
+        media_path=primary.storage_path if primary else "",
+        media_content_type=primary.content_type if primary else "",
+        media_size=primary.byte_size if primary else 0,
+        generated_metadata={
+            "workflow": "fan_fragment_ingestion_v1",
+            "source_submission_id": ingestion.source_submission_id,
+            "ingestion_id": ingestion.ingestion_id,
+            "classification": ingestion.classification,
+            "attribution": ingestion.attribution,
+            "source_urls": ingestion.source_urls,
+            "additional_media": [
+                {
+                    "media_path": item.storage_path,
+                    "media_content_type": item.content_type,
+                    "original_filename": item.filename,
+                    "media_size": item.byte_size,
+                    "checksum_sha256": item.checksum_sha256,
+                }
+                for item in media[1:]
+            ],
+        },
+        content_tags=["fan-contribution", ingestion.classification],
+    )
+    db_session.add(artifact)
+    db_session.flush()
+    ingestion.imported_artifact_id = artifact.id
+    ingestion.status = "imported"
+    db_session.commit()
+    flash("Created a private proposed artifact for review.", "success")
+    return redirect(url_for("creator.fan_fragment_inbox_show", ingestion_id=ingestion_id))
 
 
 def daily_post_family(artifact):
@@ -523,6 +727,11 @@ def threads_adapter():
 def index():
     session = get_session()
     analytics_accounts = ensure_platform_accounts(session)
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except ValueError:
+        page = 1
+    per_page = 10
     search = request.args.get("q", "").strip()
     family = request.args.get("family", "").strip().lower()
     platform = request.args.get("platform", "").strip().lower()
@@ -563,9 +772,20 @@ def index():
             )
         )
     post_count = posts_query.count()
-    posts = posts_query.order_by(Artifact.created_at.desc()).limit(60).all()
+    total_pages = max(1, (post_count + per_page - 1) // per_page)
+    page = min(page, total_pages)
+    posts = (
+        posts_query.order_by(Artifact.created_at.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+        .all()
+    )
     for post in posts:
         post.daily_post_family = daily_post_family(post)
+        active_drafts = [draft for draft in post.post_drafts if not draft.archived]
+        post.deletable_draft = bool(active_drafts) and all(
+            draft.status == "draft" and not draft.publications for draft in active_drafts
+        )
         published_platforms = {
             publication.platform
             for draft in post.post_drafts
@@ -580,6 +800,8 @@ def index():
         "index.html",
         posts=posts,
         post_count=post_count,
+        page=page,
+        total_pages=total_pages,
         search=search,
         selected_family=family,
         daily_post_families=DAILY_POST_FAMILIES,
@@ -742,6 +964,7 @@ def save_custom_post(artifact_id):
     if not artifact or (artifact.generated_metadata or {}).get("workflow") != "custom_post_v1":
         flash("Custom post not found.", "error")
         return redirect(url_for("creator.index"))
+    update_custom_post_media(artifact, request.files.get("replacement_media"))
     update_custom_post_drafts(artifact, request.form)
     session.commit()
     flash("Platform drafts saved.", "success")
@@ -761,6 +984,7 @@ def publish_custom_post(artifact_id):
         flash("This post already has a publication job in progress.", "error")
         return redirect(url_for("creator.review_custom_post", artifact_id=artifact.id))
 
+    update_custom_post_media(artifact, request.files.get("replacement_media"))
     update_custom_post_drafts(artifact, request.form)
     selected = {
         platform
@@ -957,6 +1181,47 @@ def update_custom_post_drafts(artifact, form):
         draft.updated_at = datetime.now(timezone.utc)
 
 
+def update_custom_post_media(artifact, replacement):
+    """Replace a custom post's primary attachment without disturbing live posts."""
+    if not replacement or not replacement.filename:
+        return False
+    if not str(replacement.mimetype or "").startswith(("image/", "video/")):
+        raise ValueError("Replacement media must be a photo or video file.")
+
+    metadata = dict(artifact.generated_metadata or {})
+    history = list(metadata.get("media_history") or [])
+    if artifact.media_path:
+        history.append(
+            {
+                "media_path": artifact.media_path,
+                "media_content_type": artifact.media_content_type,
+                "original_filename": artifact.original_filename,
+                "replaced_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    uploaded = save_artifact_file(replacement, current_app.config["UPLOAD_FOLDER"])
+    artifact.original_filename = uploaded["original_filename"]
+    artifact.media_path = uploaded["media_path"]
+    artifact.media_content_type = uploaded["media_content_type"]
+    artifact.media_size = uploaded["media_size"]
+    artifact.artifact_type = (
+        "video" if uploaded["media_content_type"].startswith("video/") else "image"
+    )
+    metadata["media_history"] = history
+    for key in (
+        "public_media_url",
+        "public_media_content_type",
+        "s3_bucket",
+        "s3_object_key",
+        "meta_feed_geometry_normalized",
+    ):
+        metadata.pop(key, None)
+    artifact.generated_metadata = metadata
+    artifact.updated_at = datetime.now(timezone.utc)
+    return True
+
+
 def custom_post_title(source_text):
     first_line = next((line.strip() for line in source_text.splitlines() if line.strip()), "")
     first_sentence = first_line.split(".", 1)[0].strip()
@@ -973,7 +1238,7 @@ def generate_daily_fragment():
     project_root = Path(current_app.root_path).parent
     log_path = Path(current_app.instance_path) / "daily-fragment-adhoc.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, "-m", "flask", "--app", "app", "run-daily-fragment-autopilot"]
+    command = [sys.executable, "-m", "flask", "--app", "app", "generate-daily-fragment-run"]
     if family:
         command.extend(("--family", family))
     with log_path.open("ab") as log_file:
@@ -986,7 +1251,65 @@ def generate_daily_fragment():
         )
     family_label = DAILY_POST_FAMILIES[family][0] if family else "Automatically selected"
     flash(
-        f"Today’s {family_label.lower()} post run has started. Refresh the library in a few minutes to see it.",
+        f"Your {family_label.lower()} auto draft has started. "
+        "Refresh the library in a few minutes to review it.",
+        "success",
+    )
+    return redirect(url_for("creator.index"))
+
+
+@bp.post("/posts/<int:artifact_id>/delete-draft")
+def delete_draft_post(artifact_id):
+    session = get_session()
+    artifact = session.get(Artifact, artifact_id)
+    if artifact is None or artifact.archived:
+        flash("Draft post not found.", "error")
+        return redirect(url_for("creator.index"))
+
+    active_drafts = [draft for draft in artifact.post_drafts if not draft.archived]
+    if not active_drafts or any(
+        draft.status != "draft" or draft.publications for draft in active_drafts
+    ):
+        flash("Only unpublished draft posts can be deleted.", "error")
+        return redirect(url_for("creator.index"))
+
+    artifact.archived = True
+    artifact.updated_at = datetime.now(timezone.utc)
+    for draft in active_drafts:
+        draft.archived = True
+        draft.updated_at = artifact.updated_at
+    session.commit()
+    flash(f'Draft post “{artifact.title}” deleted.', "success")
+    return redirect(url_for("creator.index"))
+
+
+@bp.post("/posts/<int:artifact_id>/delete-local")
+def delete_local_post(artifact_id):
+    """Permanently remove a post's local Creator OS records only."""
+    session = get_session()
+    artifact = session.get(Artifact, artifact_id)
+    if artifact is None:
+        flash("Local post record not found.", "error")
+        return redirect(url_for("creator.index"))
+
+    title = artifact.title
+    publication_ids = [
+        publication.id
+        for draft in artifact.post_drafts
+        for publication in draft.publications
+    ]
+    if publication_ids:
+        (
+            session.query(RemoteContent)
+            .filter(RemoteContent.post_publication_id.in_(publication_ids))
+            .update({RemoteContent.post_publication_id: None}, synchronize_session=False)
+        )
+
+    session.delete(artifact)
+    session.commit()
+    flash(
+        f'Local post record “{title}” permanently deleted. '
+        "No published platform content was changed.",
         "success",
     )
     return redirect(url_for("creator.index"))
@@ -1194,6 +1517,87 @@ def update_daily_fragment(artifact_id):
     session.commit()
     flash("Post changes saved. Republish will create fresh platform posts for this same Creator OS entry.", "success")
     return redirect(url_for("creator.edit_daily_fragment", artifact_id=artifact.id))
+
+
+@bp.get("/posts/<int:artifact_id>/categorize")
+def categorize_post(artifact_id):
+    session = get_session()
+    artifact = session.get(Artifact, artifact_id)
+    if artifact is None:
+        abort(404)
+    active_publications = [
+        publication
+        for draft in artifact.post_drafts
+        for publication in draft.publications
+        if publication.status == "published" and publication.external_post_id
+    ]
+    promotions = dict((artifact.generated_metadata or {}).get("archive_promotions") or {})
+    selected_record_type = ""
+    selected_promotion = {}
+    if promotions:
+        selected_record_type, selected_promotion = max(
+            promotions.items(),
+            key=lambda item: str((item[1] or {}).get("promoted_at") or ""),
+        )
+    return render_template(
+        "post_categorization.html",
+        artifact=artifact,
+        archive_record_types=RECORD_TYPES,
+        archive_canon_statuses=CANON_STATUSES,
+        active_publications=active_publications,
+        selected_record_type=selected_record_type,
+        selected_promotion=selected_promotion,
+    )
+
+
+@bp.post("/posts/<int:artifact_id>/categorize")
+def promote_post_to_archive(artifact_id):
+    session = get_session()
+    artifact = session.get(Artifact, artifact_id)
+    if artifact is None:
+        abort(404)
+    record_type = request.form.get("record_type", "").strip()
+    canonical_status = request.form.get("canonical_status", "").strip()
+    topics = request.form.get("topics", "").strip()
+    context_note = request.form.get("context_note", "").strip()
+    usable_in_generation = request.form.get("usable_in_generation") == "1"
+    usable_in_generation = bool(
+        usable_in_generation
+        and canonical_status in {"confirmed_canon", "accepted_model"}
+    )
+    root = current_app.config.get("CHLOE_MARKETING_ARCHIVE_ROOT")
+    service = ArchivePromotionService(session, root=root) if root else ArchivePromotionService(session)
+    try:
+        result = service.promote(
+            artifact,
+            record_type=record_type,
+            topics=topics,
+            canonical_status=canonical_status,
+            context_note=context_note,
+            usable_in_generation=usable_in_generation,
+        )
+    except (OSError, ValueError) as error:
+        session.rollback()
+        flash(f"Archive push failed: {error}", "error")
+        return redirect(url_for("creator.categorize_post", artifact_id=artifact.id))
+
+    metadata = dict(artifact.generated_metadata or {})
+    promotions = dict(metadata.get("archive_promotions") or {})
+    promotions[record_type] = {
+        "source_path": str(result.path),
+        "topics": ArchivePromotionService.clean_topics(topics),
+        "canonical_status": canonical_status,
+        "usable_in_generation": usable_in_generation,
+        "context_note": context_note,
+        "promoted_at": datetime.now(timezone.utc).isoformat(),
+    }
+    metadata["archive_promotions"] = promotions
+    artifact.generated_metadata = metadata
+    artifact.updated_at = datetime.now(timezone.utc)
+    session.commit()
+    verb = "created" if result.created else "updated"
+    flash(f"Archive {RECORD_TYPES[record_type][0].lower()} {verb}: {result.path.name}", "success")
+    return redirect(url_for("creator.categorize_post", artifact_id=artifact.id))
 
 
 @bp.post("/daily-fragments/<int:artifact_id>/regenerate-image")
