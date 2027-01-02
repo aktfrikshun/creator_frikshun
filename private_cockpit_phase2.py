@@ -9,14 +9,17 @@ from private_cockpit_phase1 import authenticated,COLUMNS as PHASE1_COLUMNS
 
 READER='creator_cockpit_phase2_reader'; EDITOR='creator_cockpit_phase2_editor'
 SCOPE='owner-private-draft-editor-v1'
+PUBLIC_ORIGIN='https://creator.frikshun.com'
+PUBLIC_HOST='creator.frikshun.com'
 COLUMNS={**PHASE1_COLUMNS,'creator_post_drafts':PHASE1_COLUMNS['creator_post_drafts']|{'updated_at'}}
 MAX_FORM_BYTES=65536
 FUNCTION_BODY_MD5='f62c258202b2ce80da0fff66fd8aacaa'
 
 def check_config(env):
     if env.get('CREATOR_COCKPIT_SCOPE')!=SCOPE:raise ValueError('Exact private editor scope required')
-    if any(k.startswith('CREATOR_') and k not in {'CREATOR_COCKPIT_SCOPE','CREATOR_READONLY_DB_HOST'} for k in env):raise ValueError('Unexpected Creator configuration')
+    if any(k.startswith('CREATOR_') and k not in {'CREATOR_COCKPIT_SCOPE','CREATOR_READONLY_DB_HOST','CREATOR_COCKPIT_PUBLIC_ORIGIN'} for k in env):raise ValueError('Unexpected Creator configuration')
     if any(env.get(k) for k in ('SECRET_KEY','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy')):raise ValueError('Unexpected session/proxy configuration')
+    if 'CREATOR_COCKPIT_PUBLIC_ORIGIN' in env and env['CREATOR_COCKPIT_PUBLIC_ORIGIN']!=PUBLIC_ORIGIN:raise ValueError('Unexpected canonical HTTPS origin')
     return validate_env(env)
 
 def reader_identity(cur):
@@ -73,13 +76,20 @@ def parse_form(form):
     if stamp.tzinfo is None or len(revision)>40:raise ValueError('Invalid revision')
     expires=int(form['expires']);return caption,tags,cta,revision,stamp,expires,form['csrf']
 
-def build_app(token,load_list,load_detail,save_draft):
+def build_app(token,load_list,load_detail,save_draft,*,public_origin=None):
     if not re.fullmatch(r'[a-f0-9]{64}',token):raise ValueError('Invalid owner token')
-    app=Flask(__name__,static_folder=None);app.config.update(TRUSTED_HOSTS=['localhost','127.0.0.1'],MAX_CONTENT_LENGTH=MAX_FORM_BYTES)
+    if public_origin not in (None,PUBLIC_ORIGIN):raise ValueError('Unexpected canonical HTTPS origin')
+    public=public_origin==PUBLIC_ORIGIN
+    app=Flask(__name__,static_folder=None);app.config.update(TRUSTED_HOSTS=['localhost','127.0.0.1',*( [PUBLIC_HOST] if public else [])],MAX_CONTENT_LENGTH=MAX_FORM_BYTES)
     @app.before_request
     def gate():
         if any(k in request.headers for k in ('Forwarded','X-Forwarded-For','X-Forwarded-Host','X-Forwarded-Proto')):abort(400)
-        read=request.method=='GET' and (request.path in ('/health','/library') or re.fullmatch(r'/library/[1-9][0-9]{0,9}',request.path))
+        # Public mode is strictly a fixed-origin application behind an independently
+        # verified HTTPS-only origin-authenticated reverse proxy. Do not trust viewer
+        # forwarding headers; the proxy must remove them before backend delivery.
+        if public and request.path!='/health' and request.host!=PUBLIC_HOST:abort(400)
+        if public and request.path=='/health' and request.host not in (PUBLIC_HOST,'localhost','127.0.0.1','localhost:5050','127.0.0.1:5050'):abort(400)
+        read=request.method=='GET' and (request.path in ('/health','/library') or (public and request.path=='/') or re.fullmatch(r'/library/[1-9][0-9]{0,9}',request.path))
         write=request.method=='POST' and re.fullmatch(r'/library/[1-9][0-9]{0,9}/draft/[1-9][0-9]{0,9}/save',request.path)
         if not read and not write:abort(404 if request.method in ('GET','POST') else 405)
         if request.path!='/library' and request.query_string:abort(404)
@@ -87,12 +97,19 @@ def build_app(token,load_list,load_detail,save_draft):
         if not authenticated(token,request.headers.get('Authorization','')):return ('Owner-private Creator editor',401,{'WWW-Authenticate':'Basic realm="Owner-private Creator editor", charset="UTF-8"'})
         if request.path=='/library' and (set(request.args)-{'q'} or len(request.args.getlist('q'))>1 or len(request.args.get('q',''))>100):abort(400)
         if write:
-            if request.headers.get('Origin')!=request.host_url.rstrip('/') or request.mimetype!='application/x-www-form-urlencoded':abort(403)
+            expected_origin=PUBLIC_ORIGIN if public else request.host_url.rstrip('/')
+            if request.headers.get('Origin')!=expected_origin or request.mimetype!='application/x-www-form-urlencoded':abort(403)
     @app.after_request
     def headers(response):
-        response.headers['Cache-Control']='no-store';response.headers['X-Content-Type-Options']='nosniff';response.headers['Content-Security-Policy']="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";response.headers['Referrer-Policy']='no-referrer';return response
+        response.headers['Cache-Control']='no-store, private, max-age=0' if public else 'no-store';response.headers['X-Content-Type-Options']='nosniff';response.headers['Content-Security-Policy']="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";response.headers['Referrer-Policy']='no-referrer'
+        if public:
+            response.headers['Pragma']='no-cache';response.headers['Vary']='Authorization';response.headers['Strict-Transport-Security']='max-age=31536000'
+        return response
     @app.get('/health')
     def health():return jsonify(status='ok')
+    if public:
+        @app.get('/')
+        def home():return redirect(url_for('library'),code=302)
     @app.get('/library')
     def library():
         q=request.args.get('q','').strip()
@@ -131,4 +148,4 @@ def create_app():
     if len({token,reader,editor})!=3:raise ValueError('Distinct owner/reader/editor credentials required')
     def connect_read():return psycopg.connect(host=host,port=5432,dbname=DB,user=READER,password=reader,connect_timeout=4,options='-c default_transaction_read_only=on -c statement_timeout=5000')
     def connect_edit():return psycopg.connect(host=host,port=5432,dbname=DB,user=EDITOR,password=editor,connect_timeout=4,options='-c statement_timeout=5000 -c lock_timeout=2000')
-    return build_app(token,lambda q:list_posts(connect_read,q),lambda a:detail_post(connect_read,a),lambda *args:edit_draft(connect_edit,*args))
+    return build_app(token,lambda q:list_posts(connect_read,q),lambda a:detail_post(connect_read,a),lambda *args:edit_draft(connect_edit,*args),public_origin=os.environ.get('CREATOR_COCKPIT_PUBLIC_ORIGIN'))
